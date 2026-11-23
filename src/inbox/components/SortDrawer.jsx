@@ -8,10 +8,31 @@ const SIZES = [10, 25, 50, 100]
 const CHUNK = 8               // emails per call to wegter-pc: each call has to finish inside Cloudflare's 100 s
 const MAX_LANES = 4           // calls in flight at once; wegter-pc's /health says how many it takes (LM Studio batches them)
 const BUSY_RETRIES = 40       // wegter-pc answers 409 while it's sorting something else; wait it out
+const CONTEXT_SHARE = 0.85    // of LM Studio's loaded context, for the groups running together; the rest is headroom
+const CHARS_PER_TOKEN = 3     // on the safe side: Gemma averages nearer 4 for English
+const CONTEXT_CODES = new Set(['context_full', 'context_small'])
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-/** How many calls to send at once. A wegter-pc that doesn't report it is the older one-at-a-time server. */
-export const lanesFor = (pc, chunks = Infinity) => Math.max(1, Math.min(MAX_LANES, Number(pc?.parallel) || 1, chunks))
+/** Tokens one call holds in LM Studio's context: the prompt, the emails, and the most the model may write (as the server caps it). */
+export const groupTokens = (part) =>
+  Math.ceil(((part.prompt || '').length + (part.emails || '').length) / CHARS_PER_TOKEN) + 200 + 100 * part.ids.length
+
+/**
+ * How many groups to send at once. Never more than wegter-pc takes (a wegter-pc that doesn't say is the
+ * older one-at-a-time server), and, given the groups, only as many as fit together in the context LM Studio
+ * loaded the model with: running calls share it, and when they overrun it LM Studio stops them all.
+ */
+export function lanesFor(pc, groups) {
+  let n = Math.min(MAX_LANES, Number(pc?.parallel) || 1)
+  if (groups) {
+    n = Math.min(n, groups.length)
+    const context = Number(pc?.context)
+    if (context > 0 && groups.length) n = Math.min(n, Math.floor((context * CONTEXT_SHARE) / Math.max(...groups.map(groupTokens))))
+  }
+  return Math.max(1, n)
+}
+
+const CONTEXT_FIX = 'In LM Studio, reload the model with a context length of 32768.'
 
 /** The start of an email's own text, taken from its ---EMAIL-n--- export block. */
 export function openingText(block, max = 140) {
@@ -151,7 +172,9 @@ function PcStatus({ pc, onCheck }) {
   if (pc.error) return <p className="ibx-pc-status"><span className="ibx-bad-dot" />{pc.error} <button type="button" className="ibx-link-btn" onClick={onCheck}>Check again</button></p>
   if (!pc.ok) return <p className="ibx-pc-status"><span className="ibx-bad-dot" />LM Studio isn’t running on wegter-pc. Open LM Studio and start its server. <button type="button" className="ibx-link-btn" onClick={onCheck}>Check again</button></p>
   if (!pc.model_ready) return <p className="ibx-pc-status"><span className="ibx-bad-dot" />LM Studio is running, but {pc.model} isn’t loaded. <button type="button" className="ibx-link-btn" onClick={onCheck}>Check again</button></p>
-  return <p className="ibx-pc-status"><span className="ibx-ok-dot" />wegter-pc is ready: {pc.model} in LM Studio.</p>
+  const loaded = pc.context ? `, loaded with ${pc.context.toLocaleString('en-US')} tokens of context`
+    : pc.loaded === false ? '. LM Studio loads it on the first call, with its saved settings' : ''
+  return <p className="ibx-pc-status"><span className="ibx-ok-dot" />wegter-pc is ready: {pc.model} in LM Studio{loaded}.</p>
 }
 
 export default function SortDrawer({ api, localAi, summary, gmail, labels, onClose, onChanged, onShowHighlights }) {
@@ -168,7 +191,8 @@ export default function SortDrawer({ api, localAi, summary, gmail, labels, onClo
   // wegter-pc
   const [reviewPc, setReviewPc] = useState(summary?.settings?.review_first ?? true)
   const [pc, setPc] = useState(null)
-  const [run, setRun] = useState(null)         // {phase, done, total, note}
+  const [run, setRun] = useState(null)         // {phase, done, total, lanes, note}
+  const [pcHint, setPcHint] = useState(null)   // after a sort LM Studio's context held back
   const stopRef = useRef(null)
   const timer = useRef(null)
 
@@ -243,50 +267,84 @@ export default function SortDrawer({ api, localAi, summary, gmail, labels, onClo
       for (let i = 0; i < ids.length; i += CHUNK) {
         chunks.push({ prompt: exp.prompt, emails: exp.blocks.slice(i, i + CHUNK).join('\n'), ids: ids.slice(i, i + CHUNK) })
       }
-      // Several calls in flight at once ("lanes"); each lane takes the next chunk as soon as its last one is back.
-      const lanes = lanesFor(pc, chunks.length)
+      // Several calls in flight at once ("lanes"); each lane takes the next group as soon as its last one is back.
+      const lanes = lanesFor(pc, chunks)
+      const unlimited = Math.min(lanesFor(pc), chunks.length)   // what the context held back
       const results = new Array(chunks.length)
-      let next = 0
+      const queue = chunks.map((_, k) => k)
+      let cap = lanes            // drops to 1 if LM Studio's context fills up anyway
+      let inFlight = 0
       let done = 0
       let waiting = 0
       let failure = null
-      const show = () => setRun({ phase: 'sort', done, total: ids.length, lanes,
-        note: waiting ? 'wegter-pc is finishing something else. Waiting…' : undefined })
+      let overflowed = false
+      const show = () => setRun({ phase: 'sort', done, total: ids.length, lanes: cap,
+        note: waiting ? 'wegter-pc is finishing something else. Waiting…'
+          : overflowed ? 'LM Studio’s context filled up with several groups at once, so the rest go one at a time.' : undefined })
       const sortChunk = async (part) => {
-        for (let attempt = 0; ; attempt++) {
+        let busy = 0
+        let retried = false
+        for (;;) {
           if (stopped()) throw new DOMException('stopped', 'AbortError')
           try {
             return (await localAi.sort(part, ctl.signal)).actions || []
           } catch (e) {
             if (e.name === 'AbortError') throw e
-            if (e.status === 409 && attempt < BUSY_RETRIES) {
+            // 409: every slot on wegter-pc is taken. One of our own finishing frees a slot, so only the
+            // waits with none of ours running count toward giving up.
+            if (e.status === 409 && (inFlight > 1 || busy++ < BUSY_RETRIES)) {
               waiting++; show()
               await sleep(3000)
               waiting--
               continue
             }
-            if (e.body?.code === 'timeout' && attempt === 0) continue   // one more try for a slow answer
+            const code = e.body?.code
+            if (!retried && (code === 'timeout' || code === 'lmstudio_failed')) {
+              // one more try: a slow answer, or LM Studio failing while it (re)loads the model
+              retried = true
+              if (code === 'lmstudio_failed') await sleep(5000)
+              continue
+            }
             throw e
           }
         }
       }
-      const lane = async () => {
-        while (next < chunks.length && !failure) {
-          const k = next++
+      const lane = async (n) => {
+        while (queue.length && !failure && n < cap) {
+          const k = queue.shift()
+          const together = cap > 1
+          inFlight++
           try {
             results[k] = await sortChunk(chunks[k])
+            done += chunks[k].ids.length
           } catch (e) {
-            failure = failure || e
-            ctl.abort()   // the first failure ends the run: stop the calls still out
-            return
+            if (together && CONTEXT_CODES.has(e.body?.code)) {
+              // The groups running together overran LM Studio's context, and it stopped all of them.
+              // Put this one back and go one at a time.
+              cap = 1
+              overflowed = true
+              queue.unshift(k)
+            } else if (!failure) {
+              failure = e
+              ctl.abort()   // the first real failure ends the run: stop the calls still out
+            }
+          } finally {
+            inFlight--
           }
-          done += chunks[k].ids.length
           show()
         }
       }
       show()
-      await Promise.all(Array.from({ length: lanes }, lane))
+      await Promise.all(Array.from({ length: lanes }, (_, n) => lane(n)))
+      while (queue.length && !failure) await lane(0)   // groups put back after the other lanes had finished
       if (failure) throw failure
+      if (overflowed) {
+        setPcHint(`LM Studio’s context filled up with several groups running at once, so this sort finished one group at a time. ${CONTEXT_FIX}`)
+      } else if (lanes < unlimited) {
+        setPcHint(`LM Studio has the model loaded with ${Number(pc.context).toLocaleString('en-US')} tokens of context, room for ${plural(lanes, 'group')} of ${CHUNK} at a time. ${CONTEXT_FIX}`)
+      } else {
+        setPcHint(null)
+      }
       const actions = results.flat()   // export order, whichever call came back first
       setRun({ phase: 'summary', done: ids.length, total: ids.length, lanes })
       // The batch note works from each email's own subject and opening text: the model no longer writes per-email summaries.
@@ -422,6 +480,7 @@ export default function SortDrawer({ api, localAi, summary, gmail, labels, onClo
         </>
       )}
 
+      {pcHint && !run && <p className="ibx-muted" role="note">{pcHint}</p>}
       {error && <p className="ibx-error" role="alert">{error}</p>}
 
       {history.length > 0 && !reviewing && (
